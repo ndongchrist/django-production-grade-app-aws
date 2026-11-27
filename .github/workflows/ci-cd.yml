@@ -1,0 +1,127 @@
+name: Django CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths: ["app/**", "k8s/**", ".github/workflows/ci-cd.yml"]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # pour OIDC
+  contents: read
+
+env:
+  AWS_REGION: eu-west-3
+  ECR_REPOSITORY: django-app
+  CLUSTER_NAME: devops60-eks
+  NAMESPACE: django
+
+# Un seul déploiement à la fois
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  # ─────────────────────────── 1. TESTS ───────────────────────────
+  test:
+    name: 1. Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements.txt
+
+      - name: Installer les dépendances
+        working-directory: app
+        run: pip install -r requirements.txt
+
+      - name: Lancer les tests Django
+        working-directory: app
+        run: python manage.py test
+
+  # ─────────────────────── 2. BUILD & PUSH ────────────────────────
+  build:
+    name: 2. Build et push vers ECR
+    needs: test
+    if: github.event_name != 'pull_request'   # sur une PR, on teste seulement
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Connexion à AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Connexion à ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Construire et pousser l'image
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+        run: |
+          docker build -t "$IMAGE" ./app
+          docker push "$IMAGE"
+          echo "Image poussée : $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────────── 3. DEPLOY ──────────────────────────
+  deploy:
+    name: 3. Déploiement sur EKS
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Connexion à AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Connexion à ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Connexion au cluster EKS
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Préparer les manifestes
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+        run: |
+          VERSION="${GITHUB_SHA::7}"
+          sed -i "s|IMAGE_PLACEHOLDER|$IMAGE|; s|VERSION_PLACEHOLDER|\"$VERSION\"|" k8s/deployment.yaml
+          grep -E "image:|value:" k8s/deployment.yaml
+
+      - name: Déployer
+        run: kubectl apply -f k8s/
+
+      - name: Attendre que la nouvelle version soit prête
+        id: rollout
+        run: kubectl rollout status deployment/django-app -n "$NAMESPACE" --timeout=120s
+
+      - name: 🚨 Rollback automatique en cas d'échec
+        if: failure() && steps.rollout.outcome == 'failure'
+        run: |
+          echo "Le déploiement a échoué : retour à la version précédente"
+          kubectl rollout undo deployment/django-app -n "$NAMESPACE"
+          kubectl rollout status deployment/django-app -n "$NAMESPACE" --timeout=120s
+
+      - name: Afficher l'adresse de l'application
+        if: success()
+        run: |
+          for i in $(seq 1 18); do
+            URL=$(kubectl get svc django-app -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$URL" ] && break
+            echo "En attente du load balancer..."; sleep 10
+          done
+          echo "Application disponible sur : http://$URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "http://$URL"

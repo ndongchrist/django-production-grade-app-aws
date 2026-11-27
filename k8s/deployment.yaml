@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: django-app
+  namespace: django
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5   # garde les 5 dernières versions pour pouvoir revenir en arrière
+  selector:
+    matchLabels:
+      app: django-app
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0     # on ne coupe jamais un ancien pod avant que le nouveau soit prêt
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: django-app
+    spec:
+      containers:
+        - name: django
+          image: IMAGE_PLACEHOLDER   # remplacé par le pipeline avec l'image exacte du commit
+          ports:
+            - containerPort: 8000
+          env:
+            - name: APP_VERSION
+              value: VERSION_PLACEHOLDER
+          readinessProbe:            # "es-tu prêt à recevoir du trafic ?"
+            httpGet:
+              path: /health/
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:             # "es-tu toujours en vie ?"
+            httpGet:
+              path: /health/
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
