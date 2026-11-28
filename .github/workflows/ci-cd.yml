@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION: eu-west-3
+  AWS_REGION: eu-west-3 # paris
   ECR_REPOSITORY: django-app
   CLUSTER_NAME: devops60-eks
   NAMESPACE: django
