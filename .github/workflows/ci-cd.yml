@@ -52,6 +52,14 @@ jobs:
     if: github.event_name != 'pull_request'   # sur une PR, on teste seulement
     runs-on: ubuntu-latest
     steps:
+      - name: 1. Voir la "carte d'identité" que GitHub délivre
+        run: |
+          TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
+          PAYLOAD=$(echo "$TOKEN" | cut -d '.' -f2 | tr '_-' '/+')
+          while [ $(( ${#PAYLOAD} % 4 )) -ne 0 ]; do PAYLOAD="${PAYLOAD}="; done
+          echo "$PAYLOAD" | base64 -d | jq '{iss, aud, sub, repository, ref, actor}'
+
       - uses: actions/checkout@v4
 
       - name: Connexion à AWS (OIDC)
