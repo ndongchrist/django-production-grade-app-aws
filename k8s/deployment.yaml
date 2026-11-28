@@ -4,7 +4,7 @@ metadata:
   name: django-app
   namespace: django
 spec:
-  replicas: 2
+  replicas: 1
   revisionHistoryLimit: 5   # garde les 5 dernières versions pour pouvoir revenir en arrière
   selector:
     matchLabels:
