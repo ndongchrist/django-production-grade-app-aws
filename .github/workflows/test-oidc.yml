@@ -13,7 +13,7 @@ jobs:
   test-aws:
     runs-on: ubuntu-latest
     steps:
-      - name: 1. Voir la "carte d'identité" que GitHub délivre
+      - name: 1. Voir la "carte d'identité" que GitHub délivre par AWS STS
         run: |
           TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
