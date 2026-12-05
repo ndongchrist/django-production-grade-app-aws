@@ -1,0 +1,55 @@
+# ──────────────────────────────────────────────────────────────
+# Valeurs PAR DÉFAUT du chart.
+# values-dev.yaml et values-prod.yaml ne contiennent que ce qui change.
+# ──────────────────────────────────────────────────────────────
+
+# Nombre de copies de l'application
+replicaCount: 1
+
+image:
+  # Adresse du dépôt ECR : fournie par le pipeline (--set image.repository=...)
+  repository: ""
+  # Étiquette de l'image : le SHA du commit, fournie par le pipeline (--set image.tag=...)
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Nom de l'environnement : affiché sur la page et ajouté aux labels
+environment: dev
+
+# Port sur lequel gunicorn écoute dans le conteneur
+containerPort: 8000
+
+service:
+  type: ClusterIP
+  port: 80
+
+# Variables d'environnement transmises à Django
+env:
+  DJANGO_ALLOWED_HOSTS: "*"
+  DJANGO_DEBUG: "false"
+
+# Vérifications de santé
+probes:
+  path: /health/
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    failureThreshold: 3
+  liveness:
+    initialDelaySeconds: 15
+    periodSeconds: 10
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    cpu: 250m
+    memory: 192Mi
+
+# Mise à jour sans interruption
+strategy:
+  maxUnavailable: 0
+  maxSurge: 1
+
+revisionHistoryLimit: 5
