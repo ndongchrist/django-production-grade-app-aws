@@ -1,11 +1,11 @@
-name: Django CI/CD
+name: Django CI/CD (Helm)
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
-    paths: ["app/**", "k8s/**", ".github/workflows/ci-cd.yml"]
+    paths: ["app/**", "chart/**", ".github/workflows/ci-cd.yml"]
   workflow_dispatch:
 
 permissions:
@@ -13,20 +13,22 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION: eu-west-3 # paris
+  AWS_REGION: eu-west-3 # Paris
   ECR_REPOSITORY: django-app
   CLUSTER_NAME: devops60-eks
-  NAMESPACE: django
+  CHART: chart/django-app
+  RELEASE: django-app
+  HELM_VERSION: v4.3.2
 
 # Un seul déploiement à la fois
 concurrency:
-  group: deploy-production
+  group: deploy
   cancel-in-progress: false
 
 jobs:
-  # ─────────────────────────── 1. TESTS ───────────────────────────
+  # ───────────────────────── 1. TESTS ─────────────────────────
   test:
-    name: 1. Tests
+    name: 1. Tests (Django + chart Helm)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,29 +39,31 @@ jobs:
           cache: pip
           cache-dependency-path: app/requirements.txt
 
-      - name: Installer les dépendances
+      - name: Tests Django
         working-directory: app
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          python manage.py test
 
-      - name: Lancer les tests Django
-        working-directory: app
-        run: python manage.py test
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
 
-  # ─────────────────────── 2. BUILD & PUSH ────────────────────────
+      - name: Vérifier le chart (dev et prod)
+        run: |
+          for ENVIRONNEMENT in dev prod; do
+            echo "── $ENVIRONNEMENT ──"
+            helm lint "$CHART" -f "$CHART/values-$ENVIRONNEMENT.yaml" --set image.repository=test/django-app
+            helm template "$RELEASE" "$CHART" -f "$CHART/values-$ENVIRONNEMENT.yaml" --set image.repository=test/django-app > /dev/null
+          done
+
+  # ───────────────────── 2. BUILD & PUSH ──────────────────────
   build:
     name: 2. Build et push vers ECR
     needs: test
     if: github.event_name != 'pull_request'   # sur une PR, on teste seulement
     runs-on: ubuntu-latest
     steps:
-      - name: 1. Voir la "carte d'identité" que GitHub délivre
-        run: |
-          TOKEN=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
-          PAYLOAD=$(echo "$TOKEN" | cut -d '.' -f2 | tr '_-' '/+')
-          while [ $(( ${#PAYLOAD} % 4 )) -ne 0 ]; do PAYLOAD="${PAYLOAD}="; done
-          echo "$PAYLOAD" | base64 -d | jq '{iss, aud, sub, repository, ref, actor}'
-
       - uses: actions/checkout@v4
 
       - name: Connexion à AWS (OIDC)
@@ -78,13 +82,16 @@ jobs:
         run: |
           docker build -t "$IMAGE" ./app
           docker push "$IMAGE"
-          echo "Image poussée : $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image poussée : \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
 
-  # ─────────────────────────── 3. DEPLOY ──────────────────────────
-  deploy:
-    name: 3. Déploiement sur EKS
+  # ───────────────────── 3. DÉPLOIEMENT DEV ───────────────────
+  deploy-dev:
+    name: 3. Déploiement DEV
     needs: build
     runs-on: ubuntu-latest
+    env:
+      NAMESPACE: django-dev
+      VALUES: values-dev.yaml
     steps:
       - uses: actions/checkout@v4
 
@@ -98,38 +105,74 @@ jobs:
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
       - name: Connexion au cluster EKS
         run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
 
-      - name: Préparer les manifestes
+      - name: Déployer avec Helm
         env:
-          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          REPOSITORY: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
         run: |
-          VERSION="${GITHUB_SHA::7}"
-          sed -i "s|IMAGE_PLACEHOLDER|$IMAGE|; s|VERSION_PLACEHOLDER|\"$VERSION\"|" k8s/deployment.yaml
-          grep -E "image:|value:" k8s/deployment.yaml
+          helm upgrade --install "$RELEASE" "$CHART" \
+            --namespace "$NAMESPACE" \
+            -f "$CHART/$VALUES" \
+            --set image.repository="$REPOSITORY" \
+            --set image.tag="$GITHUB_SHA" \
+            --wait --rollback-on-failure --timeout 3m
 
-      - name: Déployer
-        run: kubectl apply -f k8s/
-
-      - name: Attendre que la nouvelle version soit prête
-        id: rollout
-        run: kubectl rollout status deployment/django-app -n "$NAMESPACE" --timeout=120s
-
-      - name: 🚨 Rollback automatique en cas d'échec
-        if: failure() && steps.rollout.outcome == 'failure'
+      - name: Historique et adresse
+        if: always()
         run: |
-          echo "Le déploiement a échoué : retour à la version précédente"
-          kubectl rollout undo deployment/django-app -n "$NAMESPACE"
-          kubectl rollout status deployment/django-app -n "$NAMESPACE" --timeout=120s
+          helm history "$RELEASE" -n "$NAMESPACE" --max 5
+          URL=$(kubectl get svc "$RELEASE" -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' || true)
+          echo "DEV : http://$URL" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Afficher l'adresse de l'application
-        if: success()
+  # ──────────────────── 4. DÉPLOIEMENT PROD ───────────────────
+  deploy-prod:
+    name: 4. Déploiement PROD
+    needs: deploy-dev          # la prod n'est déployée que si la dev a réussi
+    runs-on: ubuntu-latest
+    environment: production    # attend une approbation manuelle
+    env:
+      NAMESPACE: django-prod
+      VALUES: values-prod.yaml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Connexion à AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Connexion à ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Connexion au cluster EKS
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Déployer avec Helm
+        env:
+          REPOSITORY: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
         run: |
-          for i in $(seq 1 18); do
-            URL=$(kubectl get svc django-app -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
-            [ -n "$URL" ] && break
-            echo "En attente du load balancer..."; sleep 10
-          done
-          echo "Application disponible sur : http://$URL" >> "$GITHUB_STEP_SUMMARY"
-          echo "http://$URL"
+          helm upgrade --install "$RELEASE" "$CHART" \
+            --namespace "$NAMESPACE" \
+            -f "$CHART/$VALUES" \
+            --set image.repository="$REPOSITORY" \
+            --set image.tag="$GITHUB_SHA" \
+            --wait --rollback-on-failure --timeout 5m
+
+      - name: Historique et adresse
+        if: always()
+        run: |
+          helm history "$RELEASE" -n "$NAMESPACE" --max 5
+          URL=$(kubectl get svc "$RELEASE" -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' || true)
+          echo "PROD : http://$URL" >> "$GITHUB_STEP_SUMMARY"
