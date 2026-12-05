@@ -22,8 +22,8 @@ PAGE = """<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1>🚀 Déployé avec GitHub Actions 1 </h1>
-    <p>Django sur Amazon EKS — Jour 52/60</p>
+    <h1>🚀 Déployé avec GitHub Actions  + Helm </h1>
+    <p>Django sur Amazon EKS — Jour 54/60</p>
     <span class="tag">Version {version}</span>
     <small>Servi par le pod {pod}</small>
   </div>
