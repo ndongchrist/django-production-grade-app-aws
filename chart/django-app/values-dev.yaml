@@ -7,3 +7,6 @@ service:
 
 env:
   DJANGO_DEBUG: "false"
+
+probes:
+  path: /sante/
