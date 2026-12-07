@@ -1,34 +1,36 @@
-name: Django CI/CD (Helm)
+name: Django CI/CD (GitOps)
+
+# Depuis le jour 55, ce pipeline ne touche PLUS au cluster.
+# Il construit l'image, puis écrit sa nouvelle étiquette dans le dépôt GitOps.
+# C'est ArgoCD, à l'intérieur du cluster, qui déploie.
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
-    paths: ["app/**", "chart/**", ".github/workflows/ci-cd.yml"]
+    paths: ["app/**", ".github/workflows/ci-cd.yml"]
   workflow_dispatch:
 
 permissions:
-  id-token: write   # pour OIDC
+  id-token: write   # pour OIDC (connexion à AWS, uniquement pour ECR)
   contents: read
 
 env:
   AWS_REGION: eu-west-3 # Paris
   ECR_REPOSITORY: django-app
-  CLUSTER_NAME: devops60-eks
-  CHART: chart/django-app
-  RELEASE: django-app
-  HELM_VERSION: v4.3.2
+  GITOPS_REPO: ndongchrist/django-production-grade-gitops-aws
 
-# Un seul déploiement à la fois
+# Une seule exécution à la fois : deux pipelines ne doivent jamais écrire
+# dans le dépôt GitOps en même temps
 concurrency:
-  group: deploy
+  group: gitops
   cancel-in-progress: false
 
 jobs:
   # ───────────────────────── 1. TESTS ─────────────────────────
   test:
-    name: 1. Tests (Django + chart Helm)
+    name: 1. Tests Django
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,23 +41,11 @@ jobs:
           cache: pip
           cache-dependency-path: app/requirements.txt
 
-      - name: Tests Django
+      - name: Lancer les tests
         working-directory: app
         run: |
           pip install -r requirements.txt
           python manage.py test
-
-      - uses: azure/setup-helm@v4
-        with:
-          version: ${{ env.HELM_VERSION }}
-
-      - name: Vérifier le chart (dev et prod)
-        run: |
-          for ENVIRONNEMENT in dev prod; do
-            echo "── $ENVIRONNEMENT ──"
-            helm lint "$CHART" -f "$CHART/values-$ENVIRONNEMENT.yaml" --set image.repository=test/django-app
-            helm template "$RELEASE" "$CHART" -f "$CHART/values-$ENVIRONNEMENT.yaml" --set image.repository=test/django-app > /dev/null
-          done
 
   # ───────────────────── 2. BUILD & PUSH ──────────────────────
   build:
@@ -84,95 +74,118 @@ jobs:
           docker push "$IMAGE"
           echo "Image poussée : \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
 
-  # ───────────────────── 3. DÉPLOIEMENT DEV ───────────────────
-  deploy-dev:
-    name: 3. Déploiement DEV
+  # ──────────────── 3. DEV : commit direct dans Git ───────────────
+  update-dev:
+    name: 3. DEV — mettre à jour le dépôt GitOps
     needs: build
     runs-on: ubuntu-latest
-    env:
-      NAMESPACE: django-dev
-      VALUES: values-dev.yaml
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Connexion à AWS (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Récupérer le dépôt GitOps
+        uses: actions/checkout@v4
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ secrets.GITOPS_TOKEN }}
 
-      - name: Connexion à ECR
-        id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - uses: azure/setup-helm@v4
-        with:
-          version: ${{ env.HELM_VERSION }}
-
-      - name: Connexion au cluster EKS
-        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
-
-      - name: Déployer avec Helm
+      - name: Écrire la nouvelle étiquette de l'image
         env:
-          REPOSITORY: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          TAG: ${{ github.sha }}
         run: |
-          helm upgrade --install "$RELEASE" "$CHART" \
-            --namespace "$NAMESPACE" \
-            -f "$CHART/$VALUES" \
-            --set image.repository="$REPOSITORY" \
-            --set image.tag="$GITHUB_SHA" \
-            --wait --rollback-on-failure --timeout 3m
+          yq -i '.image.tag = strenv(TAG)' environments/dev/values.yaml
+          git diff
 
-      - name: Historique et adresse
-        if: always()
+      - name: Commit et push
         run: |
-          helm history "$RELEASE" -n "$NAMESPACE" --max 5
-          URL=$(kubectl get svc "$RELEASE" -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' || true)
-          echo "DEV : http://$URL" >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add environments/dev/values.yaml
+          if git diff --cached --quiet; then
+            echo "La dev utilise déjà cette image : rien à faire."
+            exit 0
+          fi
+          git commit -m "dev: django-app ${GITHUB_SHA::7}" \
+                     -m "Source : https://github.com/${{ github.repository }}/commit/${{ github.sha }}"
+          # Si quelqu'un a poussé entre-temps, on se remet à jour puis on réessaie
+          for ESSAI in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && break
+            sleep 5
+          done
+          echo "✅ DEV mis à jour : ArgoCD va déployer \`${GITHUB_SHA::7}\` dans environ 1 minute" >> "$GITHUB_STEP_SUMMARY"
 
-  # ──────────────────── 4. DÉPLOIEMENT PROD ───────────────────
-  deploy-prod:
-    name: 4. Déploiement PROD
-    needs: deploy-dev          # la prod n'est déployée que si la dev a réussi
+  # ─────────────── 4. PROD : pull request de promotion ────────────
+  promote-prod:
+    name: 4. PROD — ouvrir la pull request de promotion
+    needs: update-dev
     runs-on: ubuntu-latest
-    environment: production    # attend une approbation manuelle
     env:
-      NAMESPACE: django-prod
-      VALUES: values-prod.yaml
+      GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}   # utilisé par la commande gh
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Connexion à AWS (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Récupérer le dépôt GitOps
+        uses: actions/checkout@v4
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ secrets.GITOPS_TOKEN }}
 
-      - name: Connexion à ECR
-        id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - uses: azure/setup-helm@v4
-        with:
-          version: ${{ env.HELM_VERSION }}
-
-      - name: Connexion au cluster EKS
-        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
-
-      - name: Déployer avec Helm
+      - name: Préparer la branche de promotion
         env:
-          REPOSITORY: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          TAG: ${{ github.sha }}
         run: |
-          helm upgrade --install "$RELEASE" "$CHART" \
-            --namespace "$NAMESPACE" \
-            -f "$CHART/$VALUES" \
-            --set image.repository="$REPOSITORY" \
-            --set image.tag="$GITHUB_SHA" \
-            --wait --rollback-on-failure --timeout 5m
+          BRANCHE="promote/prod-${GITHUB_SHA::7}"
+          echo "BRANCHE=$BRANCHE" >> "$GITHUB_ENV"
+          git switch -c "$BRANCHE"
+          yq -i '.image.tag = strenv(TAG)' environments/prod/values.yaml
+          git diff
 
-      - name: Historique et adresse
-        if: always()
+      - name: Commit et push de la branche
         run: |
-          helm history "$RELEASE" -n "$NAMESPACE" --max 5
-          URL=$(kubectl get svc "$RELEASE" -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' || true)
-          echo "PROD : http://$URL" >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add environments/prod/values.yaml
+          if git diff --cached --quiet; then
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            echo "La prod utilise déjà cette image : pas de promotion."
+            exit 0
+          fi
+          git commit -m "prod: promouvoir django-app ${GITHUB_SHA::7}"
+          git push --force origin "$BRANCHE"
+
+      - name: Ouvrir la pull request
+        if: env.SKIP != 'true'
+        env:
+          # Passé par une variable d'environnement, jamais directement dans le script :
+          # un message de commit ne doit pas pouvoir injecter de commandes
+          MESSAGE_COMPLET: ${{ github.event.head_commit.message }}
+        run: |
+          COMMIT_MSG=$(printf '%s\n' "$MESSAGE_COMPLET" | head -1)
+          cat > corps.md << EOF
+          ## 🚀 Promotion en production
+
+          | | |
+          |---|---|
+          | **Image** | \`django-app:${GITHUB_SHA::7}\` |
+          | **Commit** | [${GITHUB_SHA::7}](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) — ${COMMIT_MSG} |
+          | **Auteur** | @${{ github.actor }} |
+
+          Cette version tourne déjà en **dev**.
+
+          ### Avant de fusionner
+          - [ ] L'application \`django-dev\` est **Synced** et **Healthy** dans ArgoCD
+          - [ ] La page de la dev affiche la version \`${GITHUB_SHA::7}\`
+          - [ ] Le check « Valider la configuration » est vert
+
+          Fusionner cette pull request = déployer en production (ArgoCD s'en charge).
+          EOF
+          gh pr create --repo "$GITOPS_REPO" --base main --head "$BRANCHE" \
+            --title "🚀 Prod : django-app ${GITHUB_SHA::7}" --body-file corps.md
+          PR_URL=$(gh pr view "$BRANCHE" --repo "$GITOPS_REPO" --json url -q .url)
+          echo "🟡 Pull request de promotion ouverte : $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fermer les anciennes promotions
+        if: env.SKIP != 'true'
+        run: |
+          # Une seule promotion en attente à la fois : la plus récente remplace les autres
+          gh pr list --repo "$GITOPS_REPO" --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"promote/prod-\")) | select(.headRefName != \"$BRANCHE\") | .number" |
+          while read -r NUMERO; do
+            gh pr close "$NUMERO" --repo "$GITOPS_REPO" --delete-branch \
+              --comment "Remplacée par une promotion plus récente (${GITHUB_SHA::7})."
+          done
