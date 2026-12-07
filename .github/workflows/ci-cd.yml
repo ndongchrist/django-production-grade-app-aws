@@ -117,13 +117,13 @@ jobs:
     needs: update-dev
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ secrets.GITOPS_TOKEN }}   # utilisé par la commande gh
+      GH_TOKEN: ${{ secrets.GITOPS_SECRET }}   # utilisé par la commande gh
     steps:
       - name: Récupérer le dépôt GitOps
         uses: actions/checkout@v4
         with:
           repository: ${{ env.GITOPS_REPO }}
-          token: ${{ secrets.GITOPS_TOKEN }}
+          token: ${{ secrets.GITOPS_SECRET }}
 
       - name: Préparer la branche de promotion
         env:
