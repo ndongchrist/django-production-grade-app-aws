@@ -1,0 +1,12 @@
+# Environnement de DÉVELOPPEMENT : petit et économique
+replicaCount: 1
+environment: dev
+
+service:
+  type: LoadBalancer
+
+env:
+  DJANGO_DEBUG: "false"
+
+probes:
+  path: /sante/
